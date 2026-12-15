@@ -1,6 +1,5 @@
 # Dependencias
 node_modules
-package-lock.json
 
 # Configuración local / secretos
 .env
@@ -12,6 +11,8 @@ tokens/
 .wwebjs_auth/
 .wwebjs_cache/
 baileys_auth_*/
+# Las carpetas que crea el servicio (credenciales de cada número vinculado)
+auth_baileys_*/
 *.json.session
 *.data.json
 
@@ -26,3 +27,4 @@ env.example.txt
 sessions.json
 tokens/
 .wpp_browser_data/
+sessions.json.*.tmp

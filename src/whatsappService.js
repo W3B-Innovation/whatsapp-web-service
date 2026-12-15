@@ -2,7 +2,13 @@ import { DisconnectReason, makeWASocket, useMultiFileAuthState, downloadMediaMes
 import pino from 'pino'
 import fs from 'fs'
 import fetch from 'node-fetch'
-import { webhookHeaders } from './webhookAuth.js'
+import { webhookHeaders, webhookTarget, redactUrl } from './webhookAuth.js'
+import { groupingDelayMs, bufferKey } from './messageGrouping.js'
+import { authFolderFor } from './accountId.js'
+import { safeFetch, openMediaSource } from './urlGuard.js'
+import { deliverWithRetry } from './webhookDelivery.js'
+import { BoundedCache } from './boundedCache.js'
+import { createSerializedWriter } from './atomicFile.js'
 
 
 export const sessions = {}
@@ -41,25 +47,28 @@ function loadPersistentSessions() {
     }
 }
 
-function savePersistentSessions() {
-    try {
-        const metadata = {}
-        for (const id in sessions) {
-            metadata[id] = {
-                companyId: sessions[id].companyId,
-                number: sessions[id].number,
-                origin: sessions[id].origin,
-                webhookUrl: sessions[id].webhookUrl,
-                activeGroupId: sessions[id].activeGroupId,
-                activeGroupName: sessions[id].activeGroupName
-            }
+function sessionsMetadata() {
+    const metadata = {}
+    for (const id in sessions) {
+        metadata[id] = {
+            companyId: sessions[id].companyId,
+            number: sessions[id].number,
+            origin: sessions[id].origin,
+            webhookUrl: sessions[id].webhookUrl,
+            activeGroupId: sessions[id].activeGroupId,
+            activeGroupName: sessions[id].activeGroupName
         }
-        fs.promises.writeFile(SESSIONS_FILE, JSON.stringify(metadata, null, 2), 'utf8').catch((err) => {
-            console.error('[System] Error guardando sesiones persistentes asíncronas:', err?.message || err);
-        })
-    } catch (e) {
-        console.error('[System] Error guardando sesiones persistentes:', e.message)
     }
+    return JSON.stringify(metadata, null, 2)
+}
+
+// Escritura atómica (temporal + renombrar) y nunca dos a la vez: ver atomicFile.js
+const saveSessionsFile = createSerializedWriter(SESSIONS_FILE, sessionsMetadata, {
+    onError: (err) => console.error('[System] Error guardando sesiones persistentes:', err?.message || err)
+})
+
+function savePersistentSessions() {
+    saveSessionsFile()
 }
 
 loadPersistentSessions()
@@ -128,16 +137,47 @@ const companyStats = {}
 const messageBuffer = {}
 
 /**
+ * Desenvuelve envoltorios de Baileys (mensajes temporales, viewOnce, deviceSent, etc.)
+ * para leer siempre el contenido real (texto, ubicación, imagen...).
+ */
+function unwrapMessageContent(message) {
+    let current = message
+    for (let i = 0; i < 6 && current && typeof current === 'object'; i++) {
+        if (current.ephemeralMessage?.message) {
+            current = current.ephemeralMessage.message
+        } else if (current.viewOnceMessage?.message) {
+            current = current.viewOnceMessage.message
+        } else if (current.viewOnceMessageV2?.message) {
+            current = current.viewOnceMessageV2.message
+        } else if (current.viewOnceMessageV2Extension?.message) {
+            current = current.viewOnceMessageV2Extension.message
+        } else if (current.documentWithCaptionMessage?.message) {
+            current = current.documentWithCaptionMessage.message
+        } else if (current.editedMessage?.message) {
+            current = current.editedMessage.message
+        } else if (current.deviceSentMessage?.message) {
+            current = current.deviceSentMessage.message
+        } else {
+            break
+        }
+    }
+    return current || {}
+}
+
+/**
  * Función centralizada para enviar mensajes al CRM
  */
 async function sendToWebhook(accountId, msg, isHistory = false) {
     const session = sessions[accountId]
     if (!session || !session.sock) return
 
-    // Ignorar mensajes de sistema o protocolo (como desactivar mensajes temporales, reportes de claves, stubs, etc.)
-    const messageType = Object.keys(msg.message || {})[0] || 'unknown'
-    const ignoredTypes = ['protocolMessage', 'senderKeyDistributionMessage', 'senderKeyReportMessage']
-    if (ignoredTypes.includes(messageType) || msg.messageStubType) {
+    const content = unwrapMessageContent(msg.message)
+    const ignoredTypes = ['protocolMessage', 'senderKeyDistributionMessage', 'senderKeyReportMessage', 'messageContextInfo']
+    const contentKeys = Object.keys(content).filter(k => !ignoredTypes.includes(k))
+    const messageType = contentKeys[0] || Object.keys(content)[0] || 'unknown'
+
+    // Ignorar solo si NO hay contenido real (puros mensajes de sistema/protocolo)
+    if (contentKeys.length === 0 || msg.messageStubType) {
         console.log(`[${accountId}] 🚫 Ignorando mensaje de sistema/protocolo (${messageType || msg.messageStubType})`)
         return
     }
@@ -198,18 +238,32 @@ async function sendToWebhook(accountId, msg, isHistory = false) {
                 reuploadRequest: session.sock.updateMediaMessage
             })
             mediaBase64 = buffer.toString('base64')
-            mimetype = msg.message[messageType].mimetype
-            fileName = msg.message[messageType].fileName || null
+            mimetype = content[messageType]?.mimetype || null
+            fileName = content[messageType]?.fileName || null
         } catch (err) {
             console.error(`[${accountId}] Error descargando media:`, err.message)
         }
     }
 
-    const text = msg.message?.conversation ||
-        msg.message?.extendedTextMessage?.text ||
-        msg.message?.imageMessage?.caption ||
-        msg.message?.videoMessage?.caption ||
-        ""
+    const locMsg = content?.locationMessage || content?.liveLocationMessage || null
+    const rawLat = locMsg?.degreesLatitude
+    const rawLng = locMsg?.degreesLongitude
+    const latitude = rawLat !== undefined && rawLat !== null && Number.isFinite(Number(rawLat)) ? Number(rawLat) : null
+    const longitude = rawLng !== undefined && rawLng !== null && Number.isFinite(Number(rawLng)) ? Number(rawLng) : null
+
+    if (latitude !== null && longitude !== null) {
+        console.log(`[${accountId}] 📍 Ubicación nativa recibida de ${finalCleanNumber}: ${latitude}, ${longitude} (tipo=${messageType})`)
+    } else if (!content?.conversation && !content?.extendedTextMessage?.text && !content?.imageMessage?.caption && !content?.videoMessage?.caption) {
+        console.log(`[${accountId}] ℹ️ Mensaje sin texto/ubicación (tipo=${messageType}, keys=${Object.keys(msg.message || {}).join(',')})`)
+    }
+
+    const text = content?.conversation ||
+        content?.extendedTextMessage?.text ||
+        content?.imageMessage?.caption ||
+        content?.videoMessage?.caption ||
+        (latitude !== null && longitude !== null
+            ? `https://maps.google.com/?q=${latitude},${longitude}`
+            : "")
 
     if (text || msg.message) {
         // Incrementar contadores
@@ -264,76 +318,98 @@ async function sendToWebhook(accountId, msg, isHistory = false) {
                     return cachedName || null
                 })()
 
-                // Inicializar buffer para el número si no existe
-                if (!messageBuffer[finalCleanNumber]) {
-                    messageBuffer[finalCleanNumber] = {
+                // Inicializar buffer para la cuenta + número si no existe
+                const groupKey = bufferKey(accountId, finalCleanNumber)
+                if (!messageBuffer[groupKey]) {
+                    messageBuffer[groupKey] = {
                         messages: [],
                         timeout: null,
                         accountId: accountId,
                         companyId: session.companyId || null,
-                        profileName: resolvedPushName
+                        profileName: resolvedPushName,
+                        latitude: null,
+                        longitude: null
                     };
                 }
 
                 // Actualizar nombre de perfil si llega uno nuevo
                 if (resolvedPushName) {
-                    messageBuffer[finalCleanNumber].profileName = resolvedPushName;
+                    messageBuffer[groupKey].profileName = resolvedPushName;
+                }
+
+                // Guardar coordenadas si llegó un pin de ubicación nativo
+                if (latitude !== null && longitude !== null) {
+                    messageBuffer[groupKey].latitude = latitude;
+                    messageBuffer[groupKey].longitude = longitude;
                 }
 
                 // Guardar texto si no está vacío
                 if (text && text.trim()) {
-                    messageBuffer[finalCleanNumber].messages.push(text.trim());
+                    messageBuffer[groupKey].messages.push(text.trim());
                 }
 
                 // Cancelar temporizador previo
-                if (messageBuffer[finalCleanNumber].timeout) {
-                    clearTimeout(messageBuffer[finalCleanNumber].timeout);
+                if (messageBuffer[groupKey].timeout) {
+                    clearTimeout(messageBuffer[groupKey].timeout);
                 }
 
-                // Programar temporizador de 5 segundos
-                messageBuffer[finalCleanNumber].timeout = setTimeout(async () => {
-                    // Extraer datos y limpiar el buffer para este número
-                    const bufferData = messageBuffer[finalCleanNumber];
-                    delete messageBuffer[finalCleanNumber];
+                // Programar temporizador: casi inmediato con ubicación nativa; con texto, espera a que deje de escribir
+                const delayMs = groupingDelayMs({ hasLocation: latitude !== null && longitude !== null });
+                messageBuffer[groupKey].timeout = setTimeout(async () => {
+                    // Extraer datos y limpiar el buffer para esta cuenta + número
+                    const bufferData = messageBuffer[groupKey];
+                    delete messageBuffer[groupKey];
 
-                    if (!bufferData || bufferData.messages.length === 0) return;
+                    const hasCoords = bufferData && bufferData.latitude !== null && bufferData.longitude !== null;
+                    if (!bufferData || (bufferData.messages.length === 0 && !hasCoords)) return;
 
                     const concatenatedMessage = bufferData.messages.join('\n');
 
                     try {
                         console.log(`[${bufferData.accountId}] 🚀 Enviando ${bufferData.messages.length} mensajes agrupados de ${finalCleanNumber} a n8n`);
-                        const response = await fetch(webhookUrl, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                                "whatsapp_number": finalCleanNumber,
-                                "message": concatenatedMessage,
-                                "branch_id": bufferData.companyId || bufferData.accountId,
-                                "profileName": bufferData.profileName
-                            })
+                        const payload = {
+                            "whatsapp_number": finalCleanNumber,
+                            "message": concatenatedMessage,
+                            "branch_id": bufferData.companyId || bufferData.accountId,
+                            "profileName": bufferData.profileName
+                        };
+                        if (hasCoords) {
+                            payload.latitude = bufferData.latitude;
+                            payload.longitude = bufferData.longitude;
+                        }
+                        // Con reintentos si el backend no lo recibió (p. ej. mientras reinicia)
+                        const result = await deliverWithRetry(webhookTarget(webhookUrl), {
+                            body: JSON.stringify(payload),
+                            headers: webhookHeaders(webhookUrl),
+                            onRetry: ({ attempt, status, error, waitMs }) => console.warn(
+                                `[${bufferData.accountId}] ↻ Webhook agrupado de ${finalCleanNumber} sin entregar (intento ${attempt}: ${error ? error.code || error.message : 'HTTP ' + status}); reintento en ${waitMs / 1000} s`)
                         });
 
                         const cId = bufferData.companyId;
-                        if (!response.ok) {
+                        if (!result.ok) {
                             globalStats.webhookErrors++;
                             if (cId && companyStats[cId]) companyStats[cId].webhookErrors++;
-                            const errorBody = await response.text().catch(() => 'No body');
-                            console.error(`[${bufferData.accountId}] Error en webhook n8n agrupado (${response.status}): ${errorBody}`);
+                            const motivo = result.error
+                                ? (result.error.name === 'AbortError' ? 'tiempo agotado' : result.error.code || result.error.message)
+                                : `HTTP ${result.status}: ${String(result.body || '').slice(0, 300)}`;
+                            // Queda en el log para poder recuperarlo: el cliente no recibió respuesta
+                            console.error(`[${bufferData.accountId}] ❌ MENSAJE NO ENTREGADO al bot tras ${result.attempts} intento(s) (${motivo}). Cliente ${finalCleanNumber}: ${concatenatedMessage.slice(0, 200)}`);
                         } else {
                             globalStats.webhookSuccess++;
                             if (cId && companyStats[cId]) companyStats[cId].webhookSuccess++;
-                            console.log(`[${bufferData.accountId}] ✅ Mensajes agrupados enviados a n8n para ${finalCleanNumber}`);
+                            const extra = result.attempts > 1 ? ` (intento ${result.attempts})` : '';
+                            console.log(`[${bufferData.accountId}] ✅ Mensajes agrupados enviados a n8n para ${finalCleanNumber}${extra}`);
                         }
                     } catch (err) {
                         globalStats.webhookErrors++;
                         console.error(`[${bufferData.accountId}] Error al enviar webhook n8n para ${finalCleanNumber}:`, err.message);
                     }
-                }, 5000);
+                }, delayMs);
 
                 return;
             }
 
-            const response = await fetch(webhookUrl, {
+            const response = await fetch(webhookTarget(webhookUrl), {
                 method: 'POST',
                 headers: webhookHeaders(webhookUrl),
                 body: JSON.stringify({
@@ -421,7 +497,7 @@ async function notifyNameUpdate(accountId, phoneNumber, userName) {
         // Evitar spam de actualizaciones si el nombre es redundante
         // (Opcional: podrías implementar un pequeño caché de 'nombres ya enviados' aquí)
 
-        fetch(webhookUrl, {
+        fetch(webhookTarget(webhookUrl), {
             method: 'POST',
             headers: webhookHeaders(webhookUrl),
             body: JSON.stringify({
@@ -438,6 +514,8 @@ async function notifyNameUpdate(accountId, phoneNumber, userName) {
 }
 export async function connectToWhatsApp(accountId = 'default', companyId = null, browserName = 'Bitend AI CRM', origin = null, activeGroupId = null, activeGroupName = null, phoneNumber = null, webhookUrl = null) {
     let pairingCodeRequested = false
+    // Antes de crear nada: el id se vuelve nombre de carpeta y no puede traer rutas
+    authFolderFor(accountId)
     // Inicializar sesión si no existe
     if (!sessions[accountId]) {
         sessions[accountId] = {
@@ -484,7 +562,7 @@ export async function connectToWhatsApp(accountId = 'default', companyId = null,
     console.log(`[${accountId}] [MANUAL] Iniciando conexión con nombre: ${sessions[accountId].browserName}...`)
 
     // Limpieza de carpetas corruptas (sin creds.json)
-    const authFolder = `auth_baileys_${accountId}`
+    const authFolder = authFolderFor(accountId)
     if (fs.existsSync(authFolder) && !fs.existsSync(`${authFolder}/creds.json`)) {
         console.log(`[${accountId}] Limpiando auth folder corrupto...`)
         try { fs.rmSync(authFolder, { recursive: true, force: true }) } catch (e) { }
@@ -786,7 +864,7 @@ export async function connectToWhatsApp(accountId = 'default', companyId = null,
             const companyId = sessions[accountId]?.companyId || null
 
             try {
-                const response = await fetch(webhookUrl, {
+                const response = await fetch(webhookTarget(webhookUrl), {
                     method: 'POST',
                     headers: webhookHeaders(webhookUrl),
                     body: JSON.stringify({
@@ -803,9 +881,9 @@ export async function connectToWhatsApp(accountId = 'default', companyId = null,
                 })
                 const resBody = await response.json().catch(() => ({}));
                 if (response.ok) {
-                    console.log(`[${accountId}] ✅ Evento '${action}' enviado al CRM (${webhookUrl}). Respuesta:`, JSON.stringify(resBody));
+                    console.log(`[${accountId}] ✅ Evento '${action}' enviado al CRM (${redactUrl(webhookUrl)}). Respuesta:`, JSON.stringify(resBody));
                 } else {
-                    console.error(`[${accountId}] ❌ Error en respuesta CRM (${response.status}) en ${webhookUrl}:`, JSON.stringify(resBody));
+                    console.error(`[${accountId}] ❌ Error en respuesta CRM (${response.status}) en ${redactUrl(webhookUrl)}:`, JSON.stringify(resBody));
                 }
             } catch (err) {
                 console.error(`[${accountId}] ❌ Error enviando webhook de grupo:`, err.message)
@@ -876,7 +954,7 @@ export async function handleMessageUpdates(accountId, updates) {
         const companyId = sessions[accountId]?.companyId || null;
 
         try {
-            await fetch(webhookUrl, {
+            await fetch(webhookTarget(webhookUrl), {
                 method: 'POST',
                 headers: webhookHeaders(webhookUrl),
                 body: JSON.stringify({
@@ -900,26 +978,22 @@ export async function handleMessageUpdates(accountId, updates) {
 
 
 // Caché temporal de fotos de perfil (JID -> {url, timestamp})
-const profilePicCache = new Map()
-const CACHE_TTL = 1000 * 60 * 60 * 24 // 24 horas
+// 24 h por foto y a lo más 5000 números: antes el Map crecía sin tope
+const profilePicCache = new BoundedCache({ maxEntries: 5000, ttlMs: 1000 * 60 * 60 * 24 })
 
 async function getProfilePic(accountId, jid) {
-    const now = Date.now()
-    if (profilePicCache.has(jid)) {
-        const cached = profilePicCache.get(jid)
-        if (now - cached.timestamp < CACHE_TTL) return cached.url
-    }
+    if (profilePicCache.has(jid)) return profilePicCache.get(jid) // null = sin foto o privada
 
     try {
         const sock = sessions[accountId]?.sock
         if (!sock) return null
         const url = await sock.profilePictureUrl(jid, 'image')
-        profilePicCache.set(jid, { url, timestamp: now })
+        profilePicCache.set(jid, url)
         return url
     } catch (err) {
         // WhatsApp lanza error si no hay foto o por privacidad
         // Guardamos null para no reintentar constantemente en esta sesión
-        profilePicCache.set(jid, { url: null, timestamp: now })
+        profilePicCache.set(jid, null)
         return null
     }
 }
@@ -1078,7 +1152,9 @@ export async function sendMessage(accountId = 'default', number, message, media 
 
     if (media && media.url) {
         console.log(`[${accountId}] Enviando MULTIMEDIA (${media.type}) a JID resolved: ${jid}`)
-        const mediaContent = { url: media.url };
+        // Se descarga aquí, revisando el destino: con {url} Baileys seguía cualquier
+        // redirección y una ruta sin http la abría como archivo del servidor.
+        const mediaContent = await openMediaSource(media.url);
 
         if (media.type === 'video') {
             return await session.sock.sendMessage(jid, {
@@ -1142,7 +1218,7 @@ export async function logout(accountId = 'default') {
     delete sessions[accountId]
 
     // Limpiar carpeta de auth si no está conectado (cancelación de vinculación)
-    const authFolder = `auth_baileys_${accountId}`
+    const authFolder = authFolderFor(accountId)
     if (fs.existsSync(authFolder)) {
         try {
             fs.rmSync(authFolder, { recursive: true, force: true })
@@ -1242,21 +1318,30 @@ export async function resolveGroupInfo(accountId = 'default', url) {
         // 1. Seguir redirecciones si no es un link directo de WhatsApp
         if (!normalizedUrl.includes('chat.whatsapp.com')) {
             console.log(`[${accountId}] [resolve-group] No es link directo, siguiendo redirecciones...`)
-            const response = await fetch(normalizedUrl, {
-                method: 'GET',
-                redirect: 'follow',
-                timeout: 10000,
-                headers: {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-                }
-            })
-            targetUrl = response.url
+            // Cada salto se revisa: la URL la manda quien llama y no puede llevar a la red interna
+            const controller = new AbortController()
+            const timer = setTimeout(() => controller.abort(), 10000)
+            let html = null
+            try {
+                const response = await safeFetch(normalizedUrl, {
+                    signal: controller.signal,
+                    size: 2 * 1024 * 1024,
+                    headers: {
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+                    }
+                })
+                targetUrl = response.url
+                // El HTML se lee dentro del mismo plazo de 10 s
+                if (targetUrl.includes('chat.whatsapp.com')) response.body?.resume?.()
+                else html = await response.text()
+            } finally {
+                clearTimeout(timer)
+            }
             console.log(`[${accountId}] [resolve-group] URL final tras redirección: ${targetUrl}`)
 
             // Si el destino final tampoco es chat.whatsapp.com, intentar buscar el link en el HTML
-            if (!targetUrl.includes('chat.whatsapp.com')) {
+            if (html !== null) {
                 console.log(`[${accountId}] [resolve-group] Buscando link en HTML...`)
-                const html = await response.text()
                 const patterns = [
                     /chat\.whatsapp\.com\/([a-zA-Z0-9]{20,30})/,
                     /chat\.whatsapp\.com\/invite\/([a-zA-Z0-9]{20,30})/

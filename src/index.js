@@ -13,29 +13,33 @@ import { connectToWhatsApp, getStatus, sendMessage, checkNumbersOnWhatsApp, setS
 import { fetchAndSyncHistory } from './recovery.js'
 import { activeCampaigns } from './bulkService.js'
 import { setupSwagger } from './swagger.js'
+import { rejectInvalidAccountId } from './accountId.js'
+import { parseAllowedOrigins, isAllowedOrigin, CORS_ERROR } from './corsPolicy.js'
+import { createRateLimiter, trustProxySetting } from './rateLimit.js'
 
 const app = express()
 const PORT = process.env.PORT || 4000
 
+// La IP real del cliente cuando hay un nginx delante (por defecto solo se le
+// cree a un proxy en la misma máquina). La usa el límite de peticiones.
+app.set('trust proxy', trustProxySetting())
+app.disable('x-powered-by')
+
 app.use(express.json())
 
 // --- Configuración de Seguridad y Orígenes ---
-const allowedOrigins = process.env.ALLOWED_ORIGINS
-    ? process.env.ALLOWED_ORIGINS.split(',').map(o => o.trim())
-    : ['https://crm.bitend.ai', 'https://smart.w3binnovation.com', 'https://codigos.soyandrade.com', 'https://soyandrade.com'];
+const allowedOrigins = parseAllowedOrigins();
 
 app.use(cors({
     origin: (origin, callback) => {
         // Permitir peticiones sin origen (como Postman, curl o llamadas server-to-server)
         if (!origin) return callback(null, true);
 
-        const isAllowed = allowedOrigins.some(o => origin.startsWith(o)) || origin.includes('localhost');
-
-        if (isAllowed) {
+        if (isAllowedOrigin(origin, allowedOrigins)) {
             callback(null, true);
         } else {
             console.error(`[Security] Bloqueado por CORS: Origen no permitido::: (${origin})`);
-            callback(new Error('Not allowed by CORS'));
+            callback(new Error(CORS_ERROR));
         }
     }
 }));
@@ -83,6 +87,11 @@ function findSystemByKey(apiKey, registeredKeys) {
 // Sin esa variable sigue en Etapa 1 (solo registra quién llega sin llave y deja pasar).
 const REQUIRE_API_KEY = String(process.env.REQUIRE_API_KEY || '').toLowerCase() === 'true'
 
+// Peticiones sin llave válida por IP y por minuto. En modo estricto se responde
+// 429; en modo auditoría solo se avisa en el log (ese modo no bloquea nada).
+const UNAUTH_LIMIT = Number(process.env.UNAUTH_RATE_LIMIT_PER_MIN) > 0 ? Number(process.env.UNAUTH_RATE_LIMIT_PER_MIN) : 60
+const unauthLimiter = createRateLimiter({ windowMs: 60000, max: UNAUTH_LIMIT })
+
 // Middleware de autenticación de entrada (llave por sistema: header x-api-key o Authorization: Bearer)
 app.use((req, res, next) => {
     // La documentación, el favicon y los preflight de CORS no llevan llave
@@ -104,6 +113,17 @@ app.use((req, res, next) => {
         const origin = req.body?.origin || req.headers?.origin || req.headers?.referer || 'Direct Access/Other';
         console.warn(`[Auth Audit] ⚠️ ${req.method} ${req.path} SIN llave válida (Origen: ${origin}, Key recibida: ${apiKey ? 'SI (desconocida)' : 'NO'})`);
 
+        const limite = unauthLimiter.hit(req.ip || 'desconocida');
+        if (!limite.allowed) {
+            if (REQUIRE_API_KEY) {
+                res.set('Retry-After', String(limite.retryAfterSeconds));
+                return res.status(429).json({ success: false, error: 'Demasiadas peticiones sin llave. Intenta más tarde.' });
+            }
+            if (limite.first) {
+                console.warn(`[Auth Audit] ⚠️ ${req.ip} pasó de ${UNAUTH_LIMIT} peticiones sin llave por minuto (con REQUIRE_API_KEY=true se le respondería 429)`);
+            }
+        }
+
         if (REQUIRE_API_KEY) {
             return res.status(401).json({ success: false, error: 'Unauthorized: llave de API requerida' });
         }
@@ -116,6 +136,9 @@ if (REQUIRE_API_KEY && getRegisteredApiKeys().size === 0) {
     console.error('[Auth] REQUIRE_API_KEY=true pero no hay llaves registradas (API_KEYS / CRM_WEBHOOK_TOKEN): todas las peticiones serán rechazadas');
 }
 console.log(`[Auth] Autenticación de entrada: ${REQUIRE_API_KEY ? 'ESTRICTA (401 sin llave)' : 'solo auditoría (no bloquea)'}`);
+
+// El accountId se usa como nombre de carpeta: nada de rutas ("x/../../algo")
+app.use(rejectInvalidAccountId)
 
 // Middleware para normalizar accountId (solo si es necesario)
 app.use((req, res, next) => {
@@ -470,8 +493,12 @@ app.post('/fetch-history', async (req, res) => {
 })
 */
 
-// [TEST ONLY] Simula un cierre de WebSocket para probar la reconexión automática (428)
+// [TEST ONLY] Simula un cierre de WebSocket para probar la reconexión automática (428).
+// Apagado salvo ENABLE_TEST_ENDPOINTS=true: en producción dejaba a cualquiera
+// tumbarle la conexión a una cuenta.
+const ENABLE_TEST_ENDPOINTS = String(process.env.ENABLE_TEST_ENDPOINTS || '').toLowerCase() === 'true'
 app.post('/test-disconnect', (req, res) => {
+    if (!ENABLE_TEST_ENDPOINTS) return res.status(404).json({ error: 'No encontrado' })
     const { accountId = 'account-1' } = req.body
     const sock = getSocket(accountId)
     if (!sock) {
@@ -484,6 +511,21 @@ app.post('/test-disconnect', (req, res) => {
     } catch (err) {
         res.status(500).json({ error: err.message })
     }
+})
+
+// Errores: sin volcar la pila al que llama (antes un origen bloqueado o un JSON
+// mal formado devolvían la página de error de Express con rutas del servidor).
+app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err)
+    if (err?.message === CORS_ERROR) {
+        return res.status(403).json({ success: false, error: 'Origen no permitido' })
+    }
+    const status = Number(err?.status || err?.statusCode)
+    if (status >= 400 && status < 500) {
+        return res.status(status).json({ success: false, error: 'Petición inválida' })
+    }
+    console.error(`[API Error] ${req.method} ${req.path}:`, err)
+    res.status(500).json({ success: false, error: 'Error interno del servicio' })
 })
 
 app.listen(PORT, async () => {

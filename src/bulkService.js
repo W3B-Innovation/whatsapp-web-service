@@ -1,6 +1,6 @@
 import { sendMessage, getStatus } from './whatsappService.js'
 import fetch from 'node-fetch'
-import { webhookHeaders } from './webhookAuth.js'
+import { webhookHeaders, webhookTarget } from './webhookAuth.js'
 import { normalizeDrip, humanDelay, nextBatchSize, quietHoursConfig, isQuietTime, resolveSpintax, rand } from './dripPolicy.js'
 
 export { normalizeDrip, humanDelay, nextBatchSize, quietHoursConfig, isQuietTime, resolveSpintax }
@@ -27,7 +27,7 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 async function updateBulkProgress(webhookUrl, payload) {
     if (!webhookUrl) return false
     try {
-        const response = await fetch(webhookUrl, {
+        const response = await fetch(webhookTarget(webhookUrl), {
             method: 'POST',
             headers: webhookHeaders(webhookUrl),
             body: JSON.stringify({ type: 'bulk_progress', ...payload }),
@@ -156,7 +156,7 @@ export async function processBulkSend(data, deps = {}) {
 
             // Se notifica el mensaje para que aparezca en la bandeja (business_messages / business_conversations)
             if (webhookUrl && result?.key?.id) {
-                fetch(webhookUrl, {
+                fetch(webhookTarget(webhookUrl), {
                     method: 'POST',
                     headers: webhookHeaders(webhookUrl),
                     body: JSON.stringify({
