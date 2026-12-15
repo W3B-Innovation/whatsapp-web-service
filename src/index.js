@@ -9,7 +9,7 @@ dotenv.config()
 import crypto from 'crypto'
 import express from 'express'
 import cors from 'cors'
-import { connectToWhatsApp, getStatus, sendMessage, checkNumbersOnWhatsApp, setStatus, getLastQr, initExistingSessions, getNumber, getGlobalStats, logout, getSocket, sessions, getGroups, getGroupInvite, resolveGroupInfo, updateSessionConfig } from './whatsappService.js'
+import { connectToWhatsApp, getStatus, sendMessage, checkNumbersOnWhatsApp, setStatus, getLastQr, initExistingSessions, getNumber, getGlobalStats, logout, getSocket, sessions, getGroups, getGroupInvite, resolveGroupInfo, updateSessionConfig, getConnectionHealth } from './whatsappService.js'
 import { fetchAndSyncHistory } from './recovery.js'
 import { activeCampaigns } from './bulkService.js'
 import { setupSwagger } from './swagger.js'
@@ -205,15 +205,21 @@ app.get('/stats', (req, res) => {
 })
 
 // Endpoint estándar de salud para monitoreo de contenedores y servicios
+// Es pública: solo da conteos, nunca ids ni números. 'degraded' cuando una sesión vinculada
+// lleva 5 minutos o más sin conexión (sus clientes no reciben respuesta); un monitor externo
+// puede vigilar ese valor. Siempre responde 200 para que nadie reinicie el servicio por esto.
 app.get('/health', (req, res) => {
     const sessionIds = Object.keys(sessions)
-    const connectedSessions = sessionIds.filter(id => getStatus(id) === 'CONNECTED')
+    const health = getConnectionHealth()
+    const sessionsDown = health.down.filter(d => d.downForSeconds >= 5 * 60)
     res.json({
-        status: 'ok',
+        status: sessionsDown.length > 0 ? 'degraded' : 'ok',
         uptime: Math.floor(process.uptime()),
         timestamp: new Date().toISOString(),
         totalSessions: sessionIds.length,
-        connectedSessions: connectedSessions.length,
+        // Antes se comparaba contra 'CONNECTED', que nunca existe: siempre daba 0
+        connectedSessions: health.connected,
+        sessionsDown: sessionsDown.length,
         version: '2.0.0'
     })
 })

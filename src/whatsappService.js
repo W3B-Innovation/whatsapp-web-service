@@ -1,14 +1,18 @@
-import { DisconnectReason, makeWASocket, useMultiFileAuthState, downloadMediaMessage, fetchLatestWaWebVersion, isPnUser, Browsers } from '@whiskeysockets/baileys'
+import { makeWASocket, useMultiFileAuthState, downloadMediaMessage, fetchLatestWaWebVersion, isPnUser, Browsers, proto } from '@whiskeysockets/baileys'
 import pino from 'pino'
 import fs from 'fs'
 import fetch from 'node-fetch'
 import { webhookHeaders, webhookTarget, redactUrl } from './webhookAuth.js'
-import { groupingDelayMs, bufferKey } from './messageGrouping.js'
+import { groupingDelayMs, bufferKey, createMessageDeduper, DEFAULT_DEDUP_TTL_MS } from './messageGrouping.js'
 import { authFolderFor } from './accountId.js'
 import { safeFetch, openMediaSource } from './urlGuard.js'
 import { deliverWithRetry } from './webhookDelivery.js'
 import { BoundedCache } from './boundedCache.js'
 import { createSerializedWriter } from './atomicFile.js'
+import { classifyUpsert, isOwnSentMessage, isIgnoredChat, offlineMaxAgeSeconds } from './inboundPolicy.js'
+import { createUnreadableTracker, isUnreadableStub, unreadableConfig } from './unreadableMessages.js'
+import { reconnectPlan, backoffDelayMs } from './reconnectPolicy.js'
+import { createSentMessageStore } from './sentMessages.js'
 
 
 export const sessions = {}
@@ -136,6 +140,71 @@ const companyStats = {}
 // Buffer global para agrupar mensajes de clientes antes de enviarlos a n8n
 const messageBuffer = {}
 
+// Mensajes que llegaron mientras el socket estaba desconectado: se procesan si no son más viejos que esto
+const OFFLINE_MAX_AGE_SEC = offlineMaxAgeSeconds()
+
+// Paquetes del historial que sí se procesan: traen la relación LID ↔ número y los nombres, no chats viejos
+const HISTORY_DATA_TYPES = new Set([
+    proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
+    proto.HistorySync.HistorySyncType.PUSH_NAME,
+    proto.HistorySync.HistorySyncType.NON_BLOCKING_DATA
+])
+
+// Evita procesar dos veces un mismo mensaje si Baileys vuelve a entregar su id.
+// Cubre al menos la ventana de mensajes recibidos durante la desconexión.
+const incomingMessageDeduper = createMessageDeduper({ ttlMs: Math.max(DEFAULT_DEDUP_TTL_MS, OFFLINE_MAX_AGE_SEC * 1000) })
+
+// Copia de lo que mandamos, para reenviarlo si el cliente no lo pudo leer (ver sentMessages.js)
+const sentMessages = createSentMessageStore()
+
+// Mensajes que llegaron sin contenido y esperan a que WhatsApp los reenvíe (ver unreadableMessages.js)
+const UNREADABLE = unreadableConfig()
+const unreadableTracker = createUnreadableTracker({
+    waitMs: UNREADABLE.waitMs,
+    onUnresolved: (info) => {
+        onUnreadableUnresolved(info).catch(err => console.error(`[${info.accountId}] Error atendiendo mensaje sin contenido:`, err?.message || err))
+    }
+})
+
+/**
+ * La sesión contesta con el bot (restaurante, HeyChef, n8n) y no con un CRM que atiende una persona.
+ */
+function isBotSession(accountId, webhookUrl = getWebhookUrl(accountId)) {
+    const session = sessions[accountId]
+    const isCrmWebhook = typeof webhookUrl === 'string' && webhookUrl.includes('/api/whatsapp/web-sync/')
+    return !isCrmWebhook && (
+        (Boolean(session?.webhookUrl) && !session.webhookUrl.includes('/api/whatsapp/web-sync/')) ||
+        webhookUrl === process.env.OMNIREST_WEBHOOK_URL ||
+        (Boolean(process.env.PIDEFACIL_WEBHOOK_URL) && webhookUrl === process.env.PIDEFACIL_WEBHOOK_URL)
+    )
+}
+
+/** Un mensaje del cliente llegó sin contenido: se registra y se espera a que WhatsApp lo reenvíe. */
+function trackUnreadableMessage(accountId, msg) {
+    const { remoteJid, fromMe, participant, id } = msg.key || {}
+    if (fromMe || participant || isIgnoredChat(remoteJid)) return
+    if (!unreadableTracker.track(accountId, id, remoteJid)) return
+    const motivo = msg.messageStubParameters?.[0] || 'sin detalle'
+    console.warn(`[${accountId}] ⚠️ El mensaje ${id} de ${remoteJid} llegó sin contenido (${motivo}). Esperando a que WhatsApp lo reenvíe...`)
+}
+
+/** Se acabó la espera y el contenido nunca llegó: se le pide al cliente que lo repita. */
+async function onUnreadableUnresolved({ accountId, messageId, chatJid, waitedMs, inCooldown }) {
+    console.error(`[${accountId}] ❌ El mensaje ${messageId} de ${chatJid} no llegó con contenido tras ${Math.round(waitedMs / 1000)} s. Suele pasar cuando el teléfono vinculado está apagado o sin internet.`)
+    if (!UNREADABLE.enabled || !isBotSession(accountId)) return
+    if (inCooldown) {
+        console.log(`[${accountId}] A ${chatJid} ya se le pidió que repitiera hace poco; no se le vuelve a pedir.`)
+        return
+    }
+    const session = sessions[accountId]
+    if (!session?.sock || session.connectionStatus !== 'open') {
+        console.warn(`[${accountId}] No se le pudo pedir a ${chatJid} que repita su mensaje: la sesión no está conectada.`)
+        return
+    }
+    await sendMessage(accountId, chatJid, UNREADABLE.text)
+    console.log(`[${accountId}] ↩️ Se le pidió a ${chatJid} que vuelva a enviar su mensaje.`)
+}
+
 /**
  * Desenvuelve envoltorios de Baileys (mensajes temporales, viewOnce, deviceSent, etc.)
  * para leer siempre el contenido real (texto, ubicación, imagen...).
@@ -182,6 +251,14 @@ async function sendToWebhook(accountId, msg, isHistory = false) {
         return
     }
 
+    // Descartar entregas repetidas del mismo mensaje en los últimos minutos (p. ej. tras reconexión o resync)
+    // Se revisa ya con contenido real para no bloquear el reintento tras un stub de descifrado fallido.
+    const messageId = msg.key?.id
+    if (!isHistory && incomingMessageDeduper.isDuplicate(accountId, messageId)) {
+        console.log(`[${accountId}] ♻️ Ignorando mensaje duplicado (${messageId})`)
+        return
+    }
+
     const { remoteJid, fromMe, participant } = msg.key
     const rawNum = remoteJid.split('@')[0].split(':')[0]
 
@@ -213,8 +290,8 @@ async function sendToWebhook(accountId, msg, isHistory = false) {
         }
     }
 
-    // 2. FILTRAR GRUPOS Y BROADCASTS
-    if (remoteJid.endsWith('@g.us') || remoteJid.endsWith('@broadcast') || participant) {
+    // 2. FILTRAR GRUPOS, BROADCASTS Y CANALES
+    if (isIgnoredChat(remoteJid) || participant) {
         return
     }
 
@@ -279,26 +356,12 @@ async function sendToWebhook(accountId, msg, isHistory = false) {
 
         const webhookUrl = getWebhookUrl(accountId)
 
-        let profilePicUrl = null
-        try {
-            profilePicUrl = await getProfilePic(accountId, remoteJid)
-        } catch (e) {
-            console.warn(`[${accountId}] Error obteniendo foto de perfil para ${remoteJid}:`, e.message)
-        }
-
         try {
             if (isHistory) {
                 console.log(`[${accountId}] 🕒 Enviando HISTORIAL al CRM: ${finalCleanNumber} (${text.substring(0, 20)}...)`)
             }
 
-            const isCrmWebhook = typeof webhookUrl === 'string' && webhookUrl.includes('/api/whatsapp/web-sync/');
-            const isRestaurantWebhook = !isCrmWebhook && (
-                (Boolean(session.webhookUrl) && !session.webhookUrl.includes('/api/whatsapp/web-sync/')) ||
-                webhookUrl === process.env.OMNIREST_WEBHOOK_URL ||
-                (process.env.PIDEFACIL_WEBHOOK_URL && webhookUrl === process.env.PIDEFACIL_WEBHOOK_URL)
-            );
-
-            if (isRestaurantWebhook) {
+            if (isBotSession(accountId, webhookUrl)) {
                 if (fromMe) {
                     console.log(`[${accountId}] 🚫 Ignorando mensaje saliente para webhook de restaurante/n8n (fromMe es true)`)
                     return
@@ -407,6 +470,15 @@ async function sendToWebhook(accountId, msg, isHistory = false) {
                 }, delayMs);
 
                 return;
+            }
+
+            // La foto solo la usa el CRM. Antes se pedía para todos los mensajes, también los del bot,
+            // y si WhatsApp no respondía la consulta, el mensaje del cliente esperaba 60 s antes de llegar al bot.
+            let profilePicUrl = null
+            try {
+                profilePicUrl = await getProfilePic(accountId, remoteJid)
+            } catch (e) {
+                console.warn(`[${accountId}] Error obteniendo foto de perfil para ${remoteJid}:`, e.message)
             }
 
             const response = await fetch(webhookTarget(webhookUrl), {
@@ -568,6 +640,12 @@ export async function connectToWhatsApp(accountId = 'default', companyId = null,
         try { fs.rmSync(authFolder, { recursive: true, force: true }) } catch (e) { }
     }
 
+    // Si había una reconexión programada, esta conexión la reemplaza
+    if (sessions[accountId].reconnectTimer) {
+        clearTimeout(sessions[accountId].reconnectTimer)
+        sessions[accountId].reconnectTimer = null
+    }
+
     // Limpiar socket previo en memoria
     if (sessions[accountId].sock) {
         try {
@@ -578,6 +656,8 @@ export async function connectToWhatsApp(accountId = 'default', companyId = null,
     }
 
     const { state, saveCreds } = await useMultiFileAuthState(authFolder)
+    // Ya tiene un número vinculado (no está esperando QR o código)
+    sessions[accountId].linked = Boolean(state.creds?.me?.id)
 
     // Obtener la versión actual de WhatsApp Web
     const { version, isLatest } = await fetchLatestWaWebVersion()
@@ -586,20 +666,21 @@ export async function connectToWhatsApp(accountId = 'default', companyId = null,
     const sock = makeWASocket({
         version,
         auth: state,
-        logger: pino({ level: 'silent' }),
+        // Antes 'silent': los errores de descifrado y de conexión de Baileys no dejaban rastro
+        logger: pino({ level: process.env.BAILEYS_LOG_LEVEL || 'warn' }),
         browser: (phoneNumber || sessions[accountId]?.usePairingCode) ? Browsers.macOS('Chrome') : [sessions[accountId].browserName, 'Chrome', '1.0.0'],
         connectTimeoutMs: 60000,
         syncFullHistory: false, // DESACTIVADO: No recuperar historial completo al conectar
         markOnlineOnConnect: false,
         linkPreviewImageThumbnailWidth: 192,
-        // DESACTIVADO: Evita que Baileys procese los paquetes de historial.
-        shouldSyncHistoryMessage: () => false,
-        // Ayuda a Baileys a recuperar contenido de mensajes si es necesario
-        getMessage: async (key) => {
-            return {
-                conversation: '...' // Placeholder o implementación real si hubiera store
-            }
-        }
+        // Del historial solo se procesan los paquetes chicos de datos: relación LID ↔ número y nombres.
+        // Los mensajes viejos siguen sin procesarse ni mandarse al CRM (ver messaging-history.set).
+        // Con todo apagado, Baileys perdía esa relación y lo advertía: causa errores de sesión, es
+        // decir, mensajes que llegan sin contenido. Estos paquetes los manda el teléfono al vincular.
+        shouldSyncHistoryMessage: ({ syncType }) => HISTORY_DATA_TYPES.has(syncType),
+        // Contenido de un mensaje nuestro que el cliente pide de nuevo porque no lo pudo leer.
+        // Antes devolvía '...' y eso le llegaba al cliente; sin copia, Baileys no reenvía nada.
+        getMessage: async (key) => sentMessages.get(accountId, key?.id)
     })
 
     sessions[accountId].sock = sock
@@ -710,6 +791,10 @@ export async function connectToWhatsApp(accountId = 'default', companyId = null,
             const statusCode = lastDisconnect?.error?.output?.statusCode
             console.log(`[${accountId}] Conexión cerrada. Código: ${statusCode}`)
 
+            // Se cerró sesión mientras tanto, o ya hay un socket más nuevo: este cierre no es de la sesión actual
+            if (!sessions[accountId]) return
+            if (sessions[accountId].sock && sessions[accountId].sock !== sock) return
+
             // Si fue un logout intencional por duplicado, no reintentar
             if (sessions[accountId].connectionStatus === 'error_duplicate_number') {
                 console.log(`[${accountId}] 🛑 Logout por duplicado completado.`)
@@ -719,50 +804,33 @@ export async function connectToWhatsApp(accountId = 'default', companyId = null,
             sessions[accountId].sock = null
             sessions[accountId].number = null
             sessions[accountId].lastQr = null
+            // Se resetea el estado antes de reconectar para que el guard del singleton no lo bloquee
+            sessions[accountId].connectionStatus = 'disconnected'
+            if (!sessions[accountId].disconnectedAt) sessions[accountId].disconnectedAt = Date.now()
 
-            if (statusCode === DisconnectReason.restartRequired) {
-                // Flujo normal tras escanear el QR: WA desconecta para entregar las creds.
-                // Reseteamos el status primero para que el guard del singleton no lo bloquee.
-                console.log(`[${accountId}] restartRequired → reconectando para obtener credenciales...`)
-                sessions[accountId].connectionStatus = 'disconnected'
-                connectToWhatsApp(accountId, sessions[accountId]?.companyId)
+            const plan = reconnectPlan(statusCode, {
+                failures: sessions[accountId].reconnectFailures || 0,
+                linked: Boolean(state.creds?.me?.id)
+            })
 
-            } else if (statusCode === DisconnectReason.connectionClosed || statusCode === DisconnectReason.connectionLost) {
-                // 428 (connectionClosed) / 408 (connectionLost / timedOut):
-                // Los servidores de WA cerraron el WebSocket temporalmente (keepalive, rolling restart, etc.)
-                // La sesión y las credenciales son válidas → reconectar automáticamente con backoff
-                console.log(`[${accountId}] connectionClosed/Lost (${statusCode}) → reconectando en 3s...`)
-                sessions[accountId].connectionStatus = 'disconnected'
-                setTimeout(() => {
-                    connectToWhatsApp(accountId, sessions[accountId]?.companyId)
-                }, 3000)
-
-            } else if (statusCode === DisconnectReason.loggedOut || statusCode === DisconnectReason.multideviceMismatch) {
-                // Logout formal o conflicto multi-device: limpiar creds y esperar acción manual
-                console.log(`[${accountId}] Sesión cerrada/desvinculada. Limpiando datos y esperando acción manual.`)
+            if (plan.action === 'wipe') {
+                // Logout desde el teléfono, conflicto multi-device o 405: hay que vincular de nuevo
+                if (statusCode === 405) {
+                    console.error(`[${accountId}] ❌ 405: WhatsApp rechazó la conexión.`)
+                    console.error(`[${accountId}] Usa el botón 'Enlazar Cuenta' desde el CRM para reintentar manualmente.`)
+                } else {
+                    console.log(`[${accountId}] Sesión cerrada/desvinculada. Limpiando datos y esperando acción manual.`)
+                }
                 if (fs.existsSync(authFolder)) fs.rmSync(authFolder, { recursive: true, force: true })
-                sessions[accountId].connectionStatus = 'disconnected'
+                sessions[accountId].linked = false
+                sessions[accountId].needsRelink = true
 
-            } else if (statusCode === 405) {
-                // 405: WA rechazó la conexión. NO reintentar automáticamente.
-                console.error(`[${accountId}] ❌ 405: WhatsApp rechazó la conexión.`)
-                console.error(`[${accountId}] Usa el botón 'Enlazar Cuenta' desde el CRM para reintentar manualmente.`)
-                if (fs.existsSync(authFolder)) fs.rmSync(authFolder, { recursive: true, force: true })
-                sessions[accountId].connectionStatus = 'disconnected'
-
-            } else if (statusCode === DisconnectReason.unavailableService) {
-                // 503 (unavailableService): servidor de WA temporalmente no disponible
-                // (sobrecarga, rolling restart, etc.) → reconectar con backoff mayor
-                console.log(`[${accountId}] unavailableService (503) → reconectando en 5s...`)
-                sessions[accountId].connectionStatus = 'disconnected'
-                setTimeout(() => {
-                    connectToWhatsApp(accountId, sessions[accountId]?.companyId)
-                }, 5000)
+            } else if (plan.action === 'manual') {
+                // 440: otra instancia abrió esta misma sesión; 403: número bloqueado
+                console.error(`[${accountId}] ⛔ Desconectado por código ${statusCode}. Acción manual requerida.`)
 
             } else {
-                // Cualquier otro error desconocido: desconectado, sin reintento automático
-                console.log(`[${accountId}] Desconectado por código ${statusCode}. Acción manual requerida.`)
-                sessions[accountId].connectionStatus = 'disconnected'
+                scheduleReconnect(accountId, plan.delayMs, statusCode)
             }
 
         } else if (connection === 'open') {
@@ -797,6 +865,10 @@ export async function connectToWhatsApp(accountId = 'default', companyId = null,
             sessions[accountId].number = cleanNumber
             sessions[accountId].duplicateConflictId = null // Limpiar conflictos anteriores
             sessions[accountId].duplicateConflictOrigin = null
+            sessions[accountId].linked = true
+            sessions[accountId].needsRelink = false
+            sessions[accountId].reconnectFailures = 0
+            sessions[accountId].disconnectedAt = null
 
             savePersistentSessions()
             console.log(`[${accountId}] ✅ ¡Conectado exitosamente! Número: ${cleanNumber}`)
@@ -891,11 +963,39 @@ export async function connectToWhatsApp(accountId = 'default', companyId = null,
         }
     })
 
-    // Escuchar mensajes entrantes
-    sock.ev.on('messages.upsert', async (upsert) => {
-        if (upsert.messages?.length > 0 && upsert.type === 'notify') {
-            console.log(`[${accountId}] 📥 Mensaje en tiempo real: ${upsert.messages[0].key.remoteJid}`);
-            await handleMessages(accountId, upsert, false)
+    // Escuchar mensajes entrantes.
+    // 'notify' llega en vivo; 'append' trae lo que WhatsApp guardó mientras el socket estaba
+    // desconectado y también lo que manda este mismo socket (ver inboundPolicy.js).
+    sock.ev.on('messages.upsert', async ({ messages = [], type }) => {
+        const nowSec = Math.floor(Date.now() / 1000)
+        const toProcess = []
+        let tooOld = 0
+
+        for (const msg of messages) {
+            if (isOwnSentMessage(type, msg)) {
+                sentMessages.remember(accountId, msg)
+                continue
+            }
+            const kind = classifyUpsert(type, msg, { nowSec, maxAgeSec: OFFLINE_MAX_AGE_SEC })
+            if (kind === 'too_old') {
+                tooOld++
+                continue
+            }
+            if (!kind || msg.key?.remoteJid === 'status@broadcast') continue
+
+            if (kind === 'offline') {
+                console.log(`[${accountId}] 📥 Mensaje recibido durante la desconexión: ${msg.key.remoteJid}`)
+            } else {
+                console.log(`[${accountId}] 📥 Mensaje en tiempo real: ${msg.key.remoteJid}`)
+            }
+            toProcess.push(msg)
+        }
+
+        if (tooOld > 0) {
+            console.log(`[${accountId}] ⏭️ Se omiten ${tooOld} mensaje(s) de hace más de ${OFFLINE_MAX_AGE_SEC / 60} min recibidos durante la desconexión`)
+        }
+        if (toProcess.length > 0) {
+            await handleMessages(accountId, { messages: toProcess }, false)
         }
     })
 
@@ -980,6 +1080,9 @@ export async function handleMessageUpdates(accountId, updates) {
 // Caché temporal de fotos de perfil (JID -> {url, timestamp})
 // 24 h por foto y a lo más 5000 números: antes el Map crecía sin tope
 const profilePicCache = new BoundedCache({ maxEntries: 5000, ttlMs: 1000 * 60 * 60 * 24 })
+// A veces WhatsApp nunca responde la consulta de la foto (p. ej. por el token de privacidad del
+// contacto); sin tope, Baileys espera 60 s.
+const PROFILE_PIC_TIMEOUT_MS = 8000
 
 async function getProfilePic(accountId, jid) {
     if (profilePicCache.has(jid)) return profilePicCache.get(jid) // null = sin foto o privada
@@ -987,7 +1090,7 @@ async function getProfilePic(accountId, jid) {
     try {
         const sock = sessions[accountId]?.sock
         if (!sock) return null
-        const url = await sock.profilePictureUrl(jid, 'image')
+        const url = await sock.profilePictureUrl(jid, 'image', PROFILE_PIC_TIMEOUT_MS)
         profilePicCache.set(jid, url)
         return url
     } catch (err) {
@@ -999,12 +1102,11 @@ async function getProfilePic(accountId, jid) {
 }
 
 /**
- * Función independiente para procesar mensajes entrantes y salientes
+ * Función independiente para procesar mensajes entrantes y salientes.
+ * Recibe solo los mensajes que ya filtró el evento messages.upsert (en vivo, o
+ * recientes recibidos durante una desconexión).
  */
-export async function handleMessages(accountId, { messages, type }, isHistory = false) {
-    if (type !== 'notify') return
-
-    // Solo procesamos mensajes en tiempo real (notify)
+export async function handleMessages(accountId, { messages }, isHistory = false) {
     const finalIsHistory = isHistory
 
     for (const msg of messages) {
@@ -1014,6 +1116,19 @@ export async function handleMessages(accountId, { messages, type }, isHistory = 
 
         // Ignorar estados
         if (remoteJid === 'status@broadcast') continue
+
+        // Llegó sin contenido: se espera a que WhatsApp lo reenvíe (ver unreadableMessages.js)
+        if (isUnreadableStub(msg)) {
+            trackUnreadableMessage(accountId, msg)
+            continue
+        }
+
+        // Llegó el contenido de un mensaje que antes había llegado vacío
+        const waitedMs = unreadableTracker.waitingFor(accountId, msg.key.id)
+        if (waitedMs !== null) {
+            unreadableTracker.resolve(accountId, msg.key.id)
+            console.log(`[${accountId}] ✅ Llegó el contenido del mensaje ${msg.key.id} tras ${Math.round(waitedMs / 1000)} s`)
+        }
 
         // 1. DETERMINAR IDENTIDAD (Resolver LID -> Teléfono)
         const targetJid = participant || remoteJid
@@ -1070,6 +1185,69 @@ export async function handleMessages(accountId, { messages, type }, isHistory = 
         await sendToWebhook(accountId, msg, finalIsHistory)
     }
 }
+
+/**
+ * Programa una reconexión. Si al llegar la hora ya se cerró sesión o alguien más la
+ * reconectó, no hace nada; si la conexión falla antes de abrir el socket, se vuelve a programar.
+ */
+function scheduleReconnect(accountId, delayMs, reason) {
+    const session = sessions[accountId]
+    if (!session) return
+    if (session.reconnectTimer) clearTimeout(session.reconnectTimer)
+    // 515 (reinicio normal tras escanear el QR) no cuenta como intento fallido
+    if (delayMs > 0) session.reconnectFailures = (session.reconnectFailures || 0) + 1
+    console.log(`[${accountId}] ↻ Reconectando en ${delayMs / 1000} s (código ${reason}, intento ${session.reconnectFailures || 0})...`)
+
+    session.reconnectTimer = setTimeout(() => {
+        const current = sessions[accountId]
+        if (!current) return
+        current.reconnectTimer = null
+        if (current.connectionStatus !== 'disconnected') return
+        connectToWhatsApp(accountId, current.companyId).catch(err => {
+            console.error(`[${accountId}] Error al reconectar:`, err?.message || err)
+            const again = sessions[accountId]
+            if (!again) return
+            again.connectionStatus = 'disconnected'
+            scheduleReconnect(accountId, backoffDelayMs(again.reconnectFailures || 0), 'error')
+        })
+    }, delayMs)
+}
+
+/**
+ * Sesiones vinculadas que no están conectadas: mientras sigan así, sus clientes no reciben respuesta.
+ * needsRelink indica que WhatsApp desvinculó el dispositivo y hay que volver a escanear el QR.
+ */
+export function getConnectionHealth(now = Date.now()) {
+    const down = []
+    let connected = 0
+    for (const [id, s] of Object.entries(sessions)) {
+        if (s.connectionStatus === 'open') {
+            connected++
+            continue
+        }
+        if (!s.linked && !s.needsRelink) continue
+        // Intento de vincular un número que ya está conectado en otra cuenta: la otra sí atiende
+        if (s.connectionStatus === 'error_duplicate_number') continue
+        down.push({
+            id,
+            status: s.connectionStatus,
+            needsRelink: Boolean(s.needsRelink),
+            downForSeconds: Math.max(0, Math.floor((now - (s.disconnectedAt || globalStats.startTime)) / 1000))
+        })
+    }
+    return { connected, down }
+}
+
+// Cada 5 minutos deja en el log, como error, las sesiones vinculadas que llevan 5 minutos o más caídas
+const DOWN_ALERT_AFTER_SEC = 5 * 60
+setInterval(() => {
+    for (const d of getConnectionHealth().down) {
+        if (d.downForSeconds < DOWN_ALERT_AFTER_SEC) continue
+        const minutos = Math.round(d.downForSeconds / 60)
+        const accion = d.needsRelink ? 'WhatsApp la desvinculó: hay que volver a escanear el QR.' : `Estado: ${d.status}.`
+        console.error(`[${d.id}] ⛔ Sesión de WhatsApp caída hace ${minutos} min; sus clientes no reciben respuesta. ${accion}`)
+    }
+}, DOWN_ALERT_AFTER_SEC * 1000).unref()
 
 export function getSocket(accountId = 'default') {
     return sessions[accountId]?.sock || null
