@@ -285,6 +285,13 @@ async function sendToWebhook(accountId, msg, isHistory = false) {
             }
         }
 
+        // v7: el mensaje mismo puede traer su número en remoteJidAlt
+        const altPn = msg.key?.remoteJidAlt
+        if (!mapped && typeof altPn === 'string' && altPn.endsWith('@s.whatsapp.net')) {
+            mapped = altPn.split('@')[0].split(':')[0]
+            session.contactLids[originalLid] = mapped
+        }
+
         if (mapped) {
             targetJid = `${mapped}@s.whatsapp.net`
         }
@@ -298,6 +305,12 @@ async function sendToWebhook(accountId, msg, isHistory = false) {
     const myJid = session.sock.user?.id?.split(':')[0] + '@s.whatsapp.net'
     const isSelfChat = remoteJid === myJid
     const finalCleanNumber = targetJid.split('@')[0].split(':')[0]
+    // El LID de la misma persona, si se conoce: el bot lo usa para saber que es ella aunque
+    // a veces llegue por su LID y a veces por su número (p. ej. para no mandarle un recordatorio
+    // justo después de que escribió).
+    const altJid = typeof msg.key?.remoteJidAlt === 'string' ? msg.key.remoteJidAlt : ''
+    const lidConocido = originalLid || (altJid.endsWith('@lid') ? altJid.split('@')[0].split(':')[0] : null)
+    const whatsappLid = lidConocido && lidConocido !== finalCleanNumber ? lidConocido : null
 
     if (isSelfChat && fromMe) return
 
@@ -399,6 +412,9 @@ async function sendToWebhook(accountId, msg, isHistory = false) {
                 if (resolvedPushName) {
                     messageBuffer[groupKey].profileName = resolvedPushName;
                 }
+                if (whatsappLid) {
+                    messageBuffer[groupKey].whatsappLid = whatsappLid;
+                }
 
                 // Guardar coordenadas si llegó un pin de ubicación nativo
                 if (latitude !== null && longitude !== null) {
@@ -439,6 +455,9 @@ async function sendToWebhook(accountId, msg, isHistory = false) {
                         if (hasCoords) {
                             payload.latitude = bufferData.latitude;
                             payload.longitude = bufferData.longitude;
+                        }
+                        if (bufferData.whatsappLid) {
+                            payload.whatsapp_lid = bufferData.whatsappLid;
                         }
                         // Con reintentos si el backend no lo recibió (p. ej. mientras reinicia)
                         const result = await deliverWithRetry(webhookTarget(webhookUrl), {
