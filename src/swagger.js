@@ -450,6 +450,60 @@ export const openApiSpec = {
         }
       }
     },
+    "/presence": {
+      post: {
+        tags: ["Mensajería"],
+        summary: "Mostrar indicador de 'escribiendo…' o 'pausado'",
+        description: "Envía una actualización de presencia de WhatsApp (`composing`, `recording` o `paused`) para un chat. Mientras esté en `composing` o `recording`, el servicio refresca el estado periódicamente (con tope de seguridad) y lo detiene automáticamente al enviar un mensaje o recibir `paused`.",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["number"],
+                properties: {
+                  accountId: {
+                    type: "string",
+                    description: "ID de la cuenta remitente",
+                    default: "account-1"
+                  },
+                  number: {
+                    type: "string",
+                    description: "Número de teléfono destino o JID"
+                  },
+                  state: {
+                    type: "string",
+                    description: "Estado de presencia",
+                    enum: ["composing", "recording", "paused"],
+                    default: "composing"
+                  }
+                }
+              }
+            }
+          }
+        },
+        responses: {
+          200: {
+            description: "Presencia actualizada.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    success: { type: "boolean" },
+                    jid: { type: "string" },
+                    state: { type: "string" }
+                  }
+                }
+              }
+            }
+          },
+          400: { description: "Parámetros faltantes o estado inválido." },
+          503: { description: "La cuenta de WhatsApp no está conectada." }
+        }
+      }
+    },
     "/send-message": {
       post: {
         tags: ["Mensajería"],

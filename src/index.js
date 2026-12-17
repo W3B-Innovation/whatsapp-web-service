@@ -9,7 +9,7 @@ dotenv.config()
 import crypto from 'crypto'
 import express from 'express'
 import cors from 'cors'
-import { connectToWhatsApp, getStatus, sendMessage, checkNumbersOnWhatsApp, setStatus, getLastQr, initExistingSessions, getNumber, getGlobalStats, logout, getSocket, sessions, getGroups, getGroupInvite, resolveGroupInfo, updateSessionConfig, getConnectionHealth } from './whatsappService.js'
+import { connectToWhatsApp, getStatus, sendMessage, sendPresence, checkNumbersOnWhatsApp, setStatus, getLastQr, initExistingSessions, getNumber, getGlobalStats, logout, getSocket, sessions, getGroups, getGroupInvite, resolveGroupInfo, updateSessionConfig, getConnectionHealth } from './whatsappService.js'
 import { fetchAndSyncHistory } from './recovery.js'
 import { activeCampaigns } from './bulkService.js'
 import { setupSwagger } from './swagger.js'
@@ -367,15 +367,38 @@ app.post(['/check-number', '/on-whatsapp'], async (req, res) => {
     }
 });
 
+app.post('/presence', async (req, res) => {
+    const { accountId = 'account-1', number, state = 'composing' } = req.body
+
+    if (!number) {
+        return res.status(400).json({ error: 'Falta parámetro: number' })
+    }
+
+    try {
+        const result = await sendPresence(accountId, number, state)
+        res.json({ success: true, ...result })
+    } catch (error) {
+        if (error?.code === 'INVALID_PRESENCE_STATE' || error?.statusCode === 400) {
+            return res.status(400).json({ error: error.message })
+        }
+        console.warn(`[${accountId}] Error al enviar presencia (${state}):`, error.message)
+        const status = getStatus(accountId)
+        if (status !== 'open') {
+            return res.status(503).json({ error: `WhatsApp (${accountId}) no está conectado.` })
+        }
+        res.status(500).json({ error: 'Error al actualizar presencia' })
+    }
+})
+
 app.post('/send-message', async (req, res) => {
-    const { accountId = 'account-1', number, message, media } = req.body
+    const { accountId = 'account-1', number, message, media, typing } = req.body
 
     if (!number || (!message && !media)) {
         return res.status(400).json({ error: 'Faltan parámetros: number y (message o media)' })
     }
 
     try {
-        const result = await sendMessage(accountId, number, message, media)
+        const result = await sendMessage(accountId, number, message, media, { typing: Boolean(typing) })
         res.json({ success: true, result })
     } catch (error) {
         console.error(`[${accountId}] Error al enviar mensaje:`, error.message)

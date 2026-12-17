@@ -13,6 +13,7 @@ import { classifyUpsert, isOwnSentMessage, isIgnoredChat, offlineMaxAgeSeconds }
 import { createUnreadableTracker, isUnreadableStub, unreadableConfig } from './unreadableMessages.js'
 import { reconnectPlan, backoffDelayMs } from './reconnectPolicy.js'
 import { createSentMessageStore } from './sentMessages.js'
+import { createPresenceManager } from './presence.js'
 
 
 export const sessions = {}
@@ -156,6 +157,26 @@ const incomingMessageDeduper = createMessageDeduper({ ttlMs: Math.max(DEFAULT_DE
 
 // Copia de lo que mandamos, para reenviarlo si el cliente no lo pudo leer (ver sentMessages.js)
 const sentMessages = createSentMessageStore()
+
+// Control de indicador "escribiendo…" (refresca mientras la IA piensa y se apaga solo)
+const presenceManager = createPresenceManager({
+    subscribe: async (accountId, jid) => {
+        const s = sessions[accountId]
+        if (s?.sock && s.connectionStatus === 'open') {
+            await s.sock.presenceSubscribe(jid)
+        }
+    },
+    sendUpdate: async (accountId, jid, state) => {
+        const s = sessions[accountId]
+        if (!s?.sock || s.connectionStatus !== 'open') {
+            throw new Error(`WhatsApp no está conectado para la cuenta ${accountId}`)
+        }
+        await s.sock.sendPresenceUpdate(state, jid)
+    },
+    onError: (accountId, jid, op, err) => {
+        console.warn(`[${accountId}] Presencia (${op}) falló para ${jid}: ${err?.message || err}`)
+    }
+})
 
 // Mensajes que llegaron sin contenido y esperan a que WhatsApp los reenvíe (ver unreadableMessages.js)
 const UNREADABLE = unreadableConfig()
@@ -813,6 +834,7 @@ export async function connectToWhatsApp(accountId = 'default', companyId = null,
             // Se cerró sesión mientras tanto, o ya hay un socket más nuevo: este cierre no es de la sesión actual
             if (!sessions[accountId]) return
             if (sessions[accountId].sock && sessions[accountId].sock !== sock) return
+            presenceManager.clearAccount(accountId)
 
             // Si fue un logout intencional por duplicado, no reintentar
             if (sessions[accountId].connectionStatus === 'error_duplicate_number') {
@@ -1292,6 +1314,67 @@ export function getNumber(accountId = 'default') {
     return sessions[accountId]?.number || null
 }
 
+async function resolveTargetJid(session, accountId, number, { requireOnWhatsApp = false } = {}) {
+    const raw = String(number || '').trim()
+    // Si el número es largo y no tiene @, probablemente sea un LID
+    let jid = raw.includes('@') ? raw : `${raw}@s.whatsapp.net`
+    if (!raw.includes('@') && raw.length >= 15 && !raw.startsWith('521')) { // Regla heurística para LIDs
+        jid = `${raw}@lid`
+    }
+
+    // Baileys v7+: Usar isPnUser para validación lógica
+    const isPn = isPnUser(jid)
+
+    if (!session.resolvedJids) {
+        session.resolvedJids = new BoundedCache({ maxEntries: 2000, ttlMs: 10 * 60 * 1000 })
+    }
+
+    // Para números PNI (isPn: true), resolver el JID real con onWhatsApp()
+    // Esto es necesario porque WhatsApp migró a un sistema de identidad basado en número de teléfono
+    if (isPn && !jid.includes('@lid')) {
+        const cachedJid = session.resolvedJids.get(jid)
+        if (cachedJid) {
+            return { jid: cachedJid, isPn }
+        }
+        try {
+            const [result] = await session.sock.onWhatsApp(jid)
+            if (result?.exists && result?.jid) {
+                console.log(`[${accountId}] JID resuelto via onWhatsApp: ${jid} → ${result.jid}`)
+                session.resolvedJids.set(jid, result.jid)
+                jid = result.jid
+            } else {
+                console.warn(`[${accountId}] onWhatsApp: número ${raw} no encontrado en WhatsApp. JID original: ${jid}`)
+                if (requireOnWhatsApp && result && result.exists === false) {
+                    const err = new Error('El número no tiene WhatsApp')
+                    err.code = 'NOT_ON_WHATSAPP'
+                    throw err
+                }
+            }
+        } catch (err) {
+            if (err?.code === 'NOT_ON_WHATSAPP') throw err
+            console.warn(`[${accountId}] onWhatsApp falló para ${raw}, usando JID original. Error: ${err.message}`)
+        }
+    }
+
+    return { jid, isPn }
+}
+
+/**
+ * Envía estado de presencia ('composing', 'recording' o 'paused') a un chat.
+ * Mientras esté en 'composing'/'recording', refresca periódicamente hasta un tope
+ * seguro para cubrir respuestas lentas de IA y se cancela automáticamente al enviar
+ * el mensaje o al recibir 'paused'.
+ */
+export async function sendPresence(accountId = 'default', number, state = 'composing') {
+    const session = sessions[accountId]
+    if (!session || !session.sock || session.connectionStatus !== 'open') {
+        throw new Error(`WhatsApp no está conectado para la cuenta ${accountId}`)
+    }
+    const { jid } = await resolveTargetJid(session, accountId, number)
+    const applied = await presenceManager.set(accountId, jid, state)
+    return { jid, state: applied }
+}
+
 /**
  * Envía un mensaje. `options` (para envíos masivos por QR):
  *   typing           simula "escribiendo…" antes de enviar, en proporción al largo del texto
@@ -1304,35 +1387,12 @@ export async function sendMessage(accountId = 'default', number, message, media 
         throw new Error(`WhatsApp no está conectado para la cuenta ${accountId}`)
     }
 
-    // Si el número es largo y no tiene @, probablemente sea un LID
-    let jid = number.includes('@') ? number : `${number}@s.whatsapp.net`
-    if (!number.includes('@') && number.length >= 15 && !number.startsWith('521')) { // Regla heurística para LIDs
-        jid = `${number}@lid`
-    }
+    const { jid, isPn } = await resolveTargetJid(session, accountId, number, {
+        requireOnWhatsApp: Boolean(options.requireOnWhatsApp)
+    })
 
-    // Baileys v7+: Usar isPnUser para validación lógica
-    const isPn = isPnUser(jid)
-
-    // Para números PNI (isPn: true), resolver el JID real con onWhatsApp()
-    // Esto es necesario porque WhatsApp migró a un sistema de identidad basado en número de teléfono
-    if (isPn && !jid.includes('@lid')) {
-        try {
-            const [result] = await session.sock.onWhatsApp(jid)
-            if (result?.exists && result?.jid) {
-                console.log(`[${accountId}] JID resuelto via onWhatsApp: ${jid} → ${result.jid}`)
-                jid = result.jid
-            } else {
-                console.warn(`[${accountId}] onWhatsApp: número ${number} no encontrado en WhatsApp. JID original: ${jid}`)
-                if (options.requireOnWhatsApp && result && result.exists === false) {
-                    const err = new Error('El número no tiene WhatsApp')
-                    err.code = 'NOT_ON_WHATSAPP'
-                    throw err
-                }
-            }
-        } catch (err) {
-            console.warn(`[${accountId}] onWhatsApp falló para ${number}, usando JID original. Error: ${err.message}`)
-        }
-    }
+    // Si había un "escribiendo…" activo por /presence, detener su refresco para que no se reactive tras enviar
+    presenceManager.clear(accountId, jid)
 
     if (options.typing) {
         // "Escribiendo…" unos segundos, como una persona; si falla la presencia no se impide el envío
@@ -1412,6 +1472,7 @@ export async function logout(accountId = 'default') {
     }
 
     // Limpiar estado local
+    presenceManager.clearAccount(accountId)
     delete sessions[accountId]
 
     // Limpiar carpeta de auth si no está conectado (cancelación de vinculación)
